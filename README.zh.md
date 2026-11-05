@@ -173,6 +173,19 @@ sharp = require("@img/sharp-wasm32/sharp.node");
 ./install.sh --help       完整选项。
 ```
 
+### 错误报告
+
+运行失败时会自动留下日志。不用记得自己重定向，失败后关掉终端也不会把线索弄丢：
+
+```
+./install.sh --check --report              # 即使全绿也保留日志
+./install.sh --report /sdcard/install.log  # 指定路径
+```
+
+`--report` 不带路径时写到 `$TMPDIR/dsh-termux-fix-<日期>-<时间>-<pid>.log`——Termux 上可写的临时目录在那里，`/tmp` 在 Android 上不可用。不带任何参数的普通运行同样会捕获输出，但所有步骤都通过时会删掉日志，只有失败才保留。两种情况最后都会打印日志路径。
+
+日志是纯文本、不含 ANSI 转义，可以直接粘进 issue；开头就是 `--check` 打印的那段头部——commit、dsh 版本、Node 版本和架构——不需要再手动收集。
+
 `--check` 的输出大致是这样：
 
 ```
@@ -225,6 +238,7 @@ dsh 完全没装时，`--check` 不会报错退出，而是如实报告，输出
 | `DSH_FIX_WORKDIR` | `~/src` | 克隆/编译源码的暂存目录 |
 | `NODE_INC` | `$PREFIX/include/node` | 含 `node_api.h` 的目录 |
 | `NO_COLOR` | 未设置 | 关闭彩色输出 |
+| `DSH_FIX_LOG` | `$TMPDIR/dsh-termux-fix-<日期>-<时间>-<pid>.log` | `--report` 未给路径时使用的日志位置 |
 
 ## 每次升级之后
 
@@ -397,6 +411,8 @@ cd dsh-termux-fix && git pull && ./install.sh --check
 ```
 
 只需要这一条命令。请把输出完整贴过来：头部已经带了 commit hash、dsh 版本、Node 版本和架构，不用再手动收集。即使 dsh 没装好，`--check` 也会照常输出——而那正是最值得提 issue 的情况。
+
+如果报错已经滚屏过去，或者你把终端关了，别盲目重跑——直接看日志：失败的那次运行会保留报告，并把路径打在最后一行；也可以 `./install.sh --check --report` 按需生成。
 
 Issue 模板会要求填这些。缺少头部信息的 issue 可能会被要求拉取后重新提交。
 

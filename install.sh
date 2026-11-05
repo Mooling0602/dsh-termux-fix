@@ -21,6 +21,98 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=scripts/lib.sh
 source "$HERE/scripts/lib.sh"
 
+# --- Error report capture -------------------------------------------------
+# Everything a bug report needs is produced by a run that is failing, which is
+# exactly when the terminal is likeliest to be closed before anything is
+# copied. So an install run always tees its output to a log; on success the
+# log is removed again, on failure it is kept and its path announced.
+#
+# A FIFO rather than >(tee ...) process substitution: bash does not wait for a
+# process substitution at exit, so an `exit 1` from die can truncate the tail —
+# precisely the lines that explain the failure. Writing through a FIFO lets the
+# EXIT trap close the write end and `wait` for tee to drain before returning.
+#
+# Both streams are merged into the log: a pasted report with stderr interleaved
+# in the wrong order is worse than useless for an anchor-mismatch diagnosis.
+LOG_FILE=''
+LOG_FIFO=''
+LOG_TEE_PID=''
+LOG_ACTIVE=''
+LOG_TTY_FD=''
+
+default_log_path() {
+    local stamp
+    stamp=$(date +%Y%m%d-%H%M%S 2>/dev/null || echo "$$")
+    # $$ in the name: two runs in the same second would otherwise resolve to
+    # the same path, and start_log truncates it — deleting a successful run's
+    # log could then take an earlier failure's report with it.
+    printf '%s/dsh-termux-fix-%s-%s.log\n' \
+        "${TMPDIR:-/data/data/com.termux/files/usr/tmp}" "$stamp" "$$"
+}
+
+# Begin capturing. Keeps the terminal as the visible sink: tee writes to the
+# original stdout, which dup'd to fd 3 before any redirection happened.
+start_log() {
+    local path=$1
+    local dir
+    dir=$(dirname "$path")
+    if ! mkdir -p "$dir" 2>/dev/null || ! : >"$path" 2>/dev/null; then
+        warn "cannot write report to $path — continuing without one"
+        return 1
+    fi
+
+    LOG_FIFO=$(mktemp -u "${TMPDIR:-/data/data/com.termux/files/usr/tmp}/dsh-termux-fix-fifo.XXXXXX") || {
+        warn "cannot create capture FIFO — continuing without a report"
+        return 1
+    }
+    if ! mkfifo "$LOG_FIFO" 2>/dev/null; then
+        warn "cannot create capture FIFO — continuing without a report"
+        LOG_FIFO=''
+        return 1
+    fi
+
+    exec 3>&1
+    LOG_TTY_FD=3
+    tee -a "$path" < "$LOG_FIFO" >&3 &
+    LOG_TEE_PID=$!
+    exec > "$LOG_FIFO" 2>&1
+
+    LOG_FILE=$path
+    LOG_ACTIVE=1
+    printf 'dsh-termux-fix report\n  started   %s\n  log       %s\n\n' \
+        "$(date -Iseconds 2>/dev/null || date)" "$path"
+}
+
+# Close the capture and decide whether the log survives. `keep` is forced for
+# an explicit --report (the user asked for the file, so a green run keeps it)
+# or when the run failed.
+#
+# ANSI escapes are stripped from the finished file in one pass rather than
+# suppressed while running: colours were already chosen by lib.sh at source
+# time from a real TTY plus an unset NO_COLOR, so the human's terminal keeps
+# them and only the stored copy is flattened.
+finish_log() {
+    local rc=$?
+    [ -n "$LOG_ACTIVE" ] || return 0
+
+    exec 1>&- 2>&-
+    [ -n "$LOG_TEE_PID" ] && wait "$LOG_TEE_PID" 2>/dev/null
+    [ -n "$LOG_FIFO" ] && rm -f "$LOG_FIFO"
+    LOG_ACTIVE=''
+
+    if [ "${LOG_KEEP:-discard}" = keep ] || [ "$rc" -ne 0 ]; then
+        # Flatten the stored copy: ANSI escapes are noise in a pasted issue.
+        local plain
+        plain=$(sed $'s/\033\\[[0-9;]*[A-Za-z]//g' "$LOG_FILE" 2>/dev/null) && printf '%s\n' "$plain" >"$LOG_FILE"
+        printf '\n' >&"$LOG_TTY_FD"
+        printf '%serr%s report written to %s\n' "$C_RED" "$C_RESET" "$LOG_FILE" >&"$LOG_TTY_FD"
+        printf '%s  attach it when filing an issue%s\n' "$C_DIM" "$C_RESET" >&"$LOG_TTY_FD"
+    else
+        rm -f "$LOG_FILE"
+    fi
+    exec 3>&-
+}
+
 usage() {
     cat <<'TXT'
 dsh-termux-fix — make @deepseek-ai/dsh work under Termux/Android
@@ -43,11 +135,20 @@ INSTALLING DSH FIRST
     ./scripts/install-dsh.sh              # dsh
     ./scripts/install-dsh.sh --with-tui   # dsh + dsh-tui
 
+REPORTING A FAILURE
+  --report [PATH]  Write the full run to a log file and print its path.
+                   Without PATH the file lands in $TMPDIR (Termux has no
+                   writable /tmp) as dsh-termux-fix-<date>-<time>-<pid>.log.
+  A failing run writes the log automatically, so the report survives the
+  terminal being closed. NO_COLOR is forced on into the file, so it stays
+  plain text you can paste into an issue.
+
 ENVIRONMENT
   DSH_MODULES      Path to @deepseek-ai/dsh/node_modules. Default: npm root -g
   DSH_FIX_WORKDIR  Scratch dir for cloned/built sources. Default: ~/src
   NODE_INC         Directory holding node_api.h. Default: $PREFIX/include/node
   NO_COLOR         Disable coloured output.
+  DSH_FIX_LOG      Log file path used when --report is given without one.
 
 STEPS
   0  deps                       install clang, cmake, git via pkg
@@ -360,12 +461,23 @@ run_step() {
 }
 
 main() {
-    local mode=install step=''
+    local mode=install step='' report='' report_path=''
     while [ $# -gt 0 ]; do
         case "$1" in
             --check)   mode=check ;;
             --step)    shift; step=${1:-} ;;
             --step=*)  step=${1#*=} ;;
+            --report)  report=1; shift
+                       # Optional path: only take the next word if it is not
+                       # another flag, so `--report --check` works. The path is
+                       # shifted here as well, so the loop resumes on the next
+                       # flag rather than treating the path as an unknown arg.
+                       case "${1:-}" in
+                           ''|-*) : ;;
+                           *) report_path=$1; shift ;;
+                       esac
+                       continue ;;
+            --report=*) report=1; report_path=${1#*=} ;;
             --list)    list_steps; exit 0 ;;
             -h|--help) usage; exit 0 ;;
             *) die "unknown argument: $1 (try --help)" ;;
@@ -376,6 +488,26 @@ main() {
     require_android_or_linux
     require_arm64_note
     warn_if_stale
+
+    # Capture from the first real action onward. An explicit --report keeps the
+    # log even when everything passes; otherwise it is deleted on success, so a
+    # healthy install leaves no litter behind.
+    #
+    # LOG_KEEP is a global, not a `local`: the EXIT trap runs after main() has
+    # already returned and its locals are gone, so a local here is unbound at
+    # trap time and `set -u` turns a successful install into exit 1.
+    LOG_KEEP=discard
+    if [ -n "$report" ]; then
+        LOG_KEEP=keep
+        [ -n "$report_path" ] || report_path=${DSH_FIX_LOG:-$(default_log_path)}
+    else
+        report_path=$(default_log_path)
+    fi
+    start_log "$report_path" || report_path=''
+
+    # finish_log must run on every exit path, including die's `exit 1`. $? is
+    # captured first so the failure still reaches the caller.
+    trap 'finish_log' EXIT
 
     if [ "$mode" = check ]; then
         check_status

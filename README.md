@@ -173,6 +173,19 @@ The pipeline requires sharp lazily, so the packages are only consulted at the fi
 ./install.sh --help       Full options.
 ```
 
+### Failure reports
+
+A run that fails leaves a log behind. You do not have to remember to redirect anything, and closing the terminal after a failure does not lose the evidence:
+
+```
+./install.sh --check --report              # keep this log even though nothing failed
+./install.sh --report /sdcard/install.log  # choose the path
+```
+
+`--report` without a path writes to `$TMPDIR/dsh-termux-fix-<date>-<time>-<pid>.log`, which is where Termux's writable temp area is — `/tmp` is not usable on Android. A plain run with no flags still captures its output, but deletes the log when every step passes; only a failure keeps it. The path is printed as the last line either way.
+
+The log is plain text with no ANSI escapes, so it can be pasted straight into an issue, and it opens with the header `--check` prints — commit, dsh version, Node version and architecture — so nothing has to be collected by hand.
+
 `--check` output looks like this:
 
 ```
@@ -225,6 +238,7 @@ When dsh is not installed at all, `--check` reports that instead of failing, so 
 | `DSH_FIX_WORKDIR` | `~/src` | Scratch space for cloned/built sources |
 | `NODE_INC` | `$PREFIX/include/node` | Directory containing `node_api.h` |
 | `NO_COLOR` | unset | Disable coloured output |
+| `DSH_FIX_LOG` | `$TMPDIR/dsh-termux-fix-<date>-<time>-<pid>.log` | Log path used by `--report` when no path is given |
 
 ## After every upgrade
 
@@ -397,6 +411,8 @@ cd dsh-termux-fix && git pull && ./install.sh --check
 ```
 
 That is the only command you need. Paste the whole output: its header carries the commit hash, dsh version, Node version and architecture, so nothing has to be collected by hand. `--check` reports even when dsh is not installed — which is the case most worth filing.
+
+If the failure scrolled past or you closed the terminal, use the log instead of re-running blind: a failed run keeps its report and prints the path as its last line, and `./install.sh --check --report` writes one on demand.
 
 The issue template asks for this. Issues without the header may be closed with a request to re-file after pulling.
 

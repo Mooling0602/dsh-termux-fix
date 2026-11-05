@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.13.0] — 2026-11-06
+
+### Added
+
+- **`--report [PATH]`, and a report file for every failed run.** A failure used to exist only on the terminal, so the evidence was gone the moment the scrollback was cleared — and a failing run is exactly the one worth attaching to an issue. `./install.sh --report` keeps a log even when everything passes, `--report <path>` puts it where you want it, and a plain run with no flags captures its output too but deletes the log if every step succeeds, so a healthy install leaves no litter. Without a path the file lands in `$TMPDIR` (Termux has no writable `/tmp`) as `dsh-termux-fix-<date>-<time>-<pid>.log`; `DSH_FIX_LOG` overrides the default. ANSI escapes are stripped when the file is finalised rather than suppressed while running, so the terminal keeps its colours and only the stored copy is plain text, and the log opens with the same header `--check` prints — a pasted report needs nothing collected by hand.
+- **The capture is a FIFO, not `>(tee ...)` process substitution.** Bash does not wait for a process substitution before exiting, so `exit 1` from `die` could truncate the tail — precisely the lines that explain the failure. Writing through a named pipe lets an `EXIT` trap close the write end and `wait` for `tee` to drain.
+
+### Fixed
+
+- **Step 8 refused to patch `dsh-fs-local` on dsh 0.2.2-rc.1 with `publish anchor not found exactly once`.** Upstream turned `createIfAbsent` from an optional object into a boolean flag on `options` and hoisted the display path into a function-scope `displayPath`, so the anchor matched zero times. The `link()`-denied fallback itself was unaffected — `linkFile(tempPath, absolutePath)` is still there — so only the anchor needed to move. The anchor is now a **candidate list** carrying both shapes, tried in order, and the chosen shape is named in the output. Rewriting it for the new layout alone would have silently broken 0.2.1 and older; the list keeps both ends of the range patched. A shape matching more than once aborts instead of guessing, because replacing two sites with one replacement would drop the second.
+- **A clean install exited 1 with `keep_explicit: unbound variable` after printing `ok done — restart dsh`.** The report mode was stored in a `local` inside `main()`, but the `EXIT` trap that reads it runs *after* `main` returns, when its locals are gone — and under `set -u` that unbound expansion is a fatal error. Any script or CI caller saw failure from a fully successful run. The mode is now a global, and the trap reads it with a fallback.
+
 ## [1.12.0] — 2026-10-24
 
 ### Added

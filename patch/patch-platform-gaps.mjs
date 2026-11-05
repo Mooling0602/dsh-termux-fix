@@ -123,13 +123,26 @@ const _dshTermuxRenameNoReplace = (from, to) => new Promise((resolve, reject) =>
 	});
 });`;
 
-const PUBLISH_ANCHOR = `		if (createIfAbsent !== void 0) try {
+// The publish branch is the one anchor that moved in a dsh release that
+// otherwise left this file alone, so it is kept as a candidate list rather
+// than a single string: when 0.2.2-rc.1 turned `createIfAbsent` from an
+// optional object into a boolean flag (`options.createIfAbsent`) and hoisted
+// the display path into a function-scope `displayPath`, rewriting the anchor
+// for the new layout silently stopped working for 0.2.1 and older. Trying
+// every known shape keeps both ends of the range patched.
+//
+// Each entry is {label, anchor, replacement}; the replacement keeps whatever
+// the shape calls its display path so the diagnostic text is unchanged.
+const PUBLISH_SHAPES = [
+    {
+        // dsh <= 0.2.1: createIfAbsent is the options object itself.
+        label: 'dsh <= 0.2.1',
+        anchor: `		if (createIfAbsent !== void 0) try {
 			await linkFile(tempPath, absolutePath);
 		} catch (error) {
 			await throwGuardedCreateFailure(error, absolutePath, createIfAbsent.displayPath, inspectPublicationTarget);
-		}`;
-
-const PUBLISH_REPLACEMENT = `		if (createIfAbsent !== void 0) try {
+		}`,
+        replacement: `		if (createIfAbsent !== void 0) try {
 			await linkFile(tempPath, absolutePath);
 		} catch (error) {
 			/* dsh-termux-fix: Android SELinux denies link() outright (EACCES/EPERM), and
@@ -145,7 +158,36 @@ const PUBLISH_REPLACEMENT = `		if (createIfAbsent !== void 0) try {
 					await throwGuardedCreateFailure(renameError, absolutePath, createIfAbsent.displayPath, inspectPublicationTarget);
 				}
 			} else await throwGuardedCreateFailure(error, absolutePath, createIfAbsent.displayPath, inspectPublicationTarget);
-		}`;
+		}`,
+    },
+    {
+        // dsh >= 0.2.2: createIfAbsent became a boolean on `options`, and
+        // displayPath is a local resolved at the top of writeFileAtomic.
+        label: 'dsh >= 0.2.2',
+        anchor: `		if (options.createIfAbsent) try {
+			await linkFile(tempPath, absolutePath);
+		} catch (error) {
+			await throwGuardedCreateFailure(error, absolutePath, displayPath, inspectPublicationTarget);
+		}`,
+        replacement: `		if (options.createIfAbsent) try {
+			await linkFile(tempPath, absolutePath);
+		} catch (error) {
+			/* dsh-termux-fix: Android SELinux denies link() outright (EACCES/EPERM), and
+			   this branch is the exclusive-create half of every write to a missing file —
+			   without a fallback the write tool cannot create anything. renameat2 with
+			   RENAME_NOREPLACE is atomic and reports EEXIST on collision, which is the
+			   same contract link-when-absent gave the caller. */
+			const _dshTermuxDenied = error instanceof Error && "code" in error && (error.code === "EACCES" || error.code === "EPERM");
+			if (_dshTermuxDenied) {
+				try {
+					await _dshTermuxRenameNoReplace(tempPath, absolutePath);
+				} catch (renameError) {
+					await throwGuardedCreateFailure(renameError, absolutePath, displayPath, inspectPublicationTarget);
+				}
+			} else await throwGuardedCreateFailure(error, absolutePath, displayPath, inspectPublicationTarget);
+		}`,
+    },
+];
 
 const count = (haystack, needle) => haystack.split(needle).length - 1;
 
@@ -174,13 +216,29 @@ function patchFsLocal() {
     }
 
     if (!src.includes('_dshTermuxRenameNoReplace(tempPath, absolutePath)')) {
-        if (count(src, PUBLISH_ANCHOR) !== 1) {
-            console.error('    fs-local: publish anchor not found exactly once (upstream layout changed)');
+        // Pick the shape whose anchor is uniquely present. A shape that matches
+        // zero times is simply not this dsh version; one that matches more than
+        // once is ambiguous and must abort, because replacing two sites with one
+        // replacement string would silently drop the second.
+        let shape;
+        const ambiguous = [];
+        for (const candidate of PUBLISH_SHAPES) {
+            const hits = count(src, candidate.anchor);
+            if (hits === 1) { shape = candidate; break; }
+            if (hits > 1) ambiguous.push(`${candidate.label} (${hits}x)`);
+        }
+        if (ambiguous.length > 0) {
+            console.error(`    fs-local: publish anchor is ambiguous: ${ambiguous.join(', ')} — refusing to guess (upstream layout changed)`);
             return false;
         }
-        src = src.replace(PUBLISH_ANCHOR, PUBLISH_REPLACEMENT);
+        if (shape === undefined) {
+            console.error('    fs-local: publish anchor not found in any known shape (upstream layout changed)');
+            console.error(`    fs-local: tried ${PUBLISH_SHAPES.map((s) => s.label).join(', ')}`);
+            return false;
+        }
+        src = src.replace(shape.anchor, shape.replacement);
         changed = true;
-        console.log('    fs-local: exclusive-create publish falls back to renameat2(RENAME_NOREPLACE)');
+        console.log(`    fs-local: exclusive-create publish falls back to renameat2(RENAME_NOREPLACE) [${shape.label}]`);
     }
 
     // Both markers must now be present, whether or not this run wrote anything.
