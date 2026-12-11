@@ -348,7 +348,7 @@ pkg reinstall cmake     # 仅当 libc++ 是新的、cmake 自身损坏时
 
 **`Could not find @vscode/ripgrep-android-arm64`**——`glob` 与 `grep` 工具报 `SEARCH_FAILED ... ripgrep launch failed`。`dsh-tool-fs-search` 通过 `@vscode/ripgrep` 定位 ripgrep，后者要求存在 `@vscode/ripgrep-<platform>-<arch>/bin/rg`；registry 上有十二个这样的包，没有一个面向 Android。修法是把 `@vscode/ripgrep-android-arm64/bin/rg` 建成指向系统 `rg` 的符号链接——`require.resolve()` 只要文件在就行，而链接保证 `pkg upgrade ripgrep` 之后 dsh 用的是同一个二进制。
 
-**`write` 无法创建新文件**——`EACCES ... link '....tmpdir/xxx.tmp' -> 'xxx'`。`dsh-fs-local` 用一个同目录下的私有暂存文件发布写入，新文件走 `link(2)`；Android SELinux 直接拒绝硬链接，所以只要目标文件还不存在，`write` 就必然失败（改已有文件走的是 `rename(2)`，因此不受影响）。修法是捕获 `EACCES`/`EPERM` 后改用 `renameat2(RENAME_NOREPLACE)`：原子、冲突时报 `EEXIST`，与 `link`-when-absent 的契约一致，由 step 3 已经提供的 `system.node` 绑定实现。
+**`write` 无法创建新文件**——`EACCES ... link '....tmpdir/xxx.tmp' -> 'xxx'`。文件操作链路用同目录下的私有暂存文件发布写入，新文件走 `link(2)`；Android SELinux 直接拒绝硬链接，所以只要目标文件还不存在，`write` 就必然失败（改已有文件走的是 `rename(2)`，因此不受影响）。dsh 0.2.2 及以前，这个调用在 `dsh-fs-local` 里；0.2.3-alpha.4 把它移到了 `@deepseek-ai/dsh-util-file-operations`，由后端提供 hook。修法是在 `dsh-fs-local` 里注入 `linkFile` hook，捕获 `EACCES`/`EPERM` 后改用 `renameat2(RENAME_NOREPLACE)`：原子、冲突时报 `EEXIST`，与 `link`-when-absent 的契约一致，由 step 3 已经提供的 `system.node` 绑定实现。
 
 这三个都是惰性触发的：由第一次写入、第一次搜索、第一次图片操作触发，启动时看不出问题。运行中的 dsh 需要重启才能用上其中任何一个——第 4、8 步改的是已安装的 JavaScript，而第 9 步装的包，附件链路也只在第一次图片操作时才加载。
 

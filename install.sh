@@ -390,7 +390,8 @@ check_status() {
     fi
     local fsl=$dmod/@deepseek-ai/dsh-fs-local/lib/index.js
     if [ -f "$fsl" ]; then
-        if grep -qF 'dsh-termux-fix: fs-local link helper' "$fsl"; then
+        if grep -qF 'dsh-termux-fix: fs-local link helper' "$fsl" \
+           && grep -qE 'linkFile: _dshTermuxLinkFile|_dshTermuxRenameNoReplace\(tempPath, absolutePath\)' "$fsl"; then
             status "8 fs-local link fallback" "patched"
         else
             status "8 fs-local link fallback" "NOT patched (write cannot create files)"

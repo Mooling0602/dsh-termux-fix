@@ -12,11 +12,14 @@
 //      system ripgrep Termux already ships. The shim is a symlink, so the
 //      binary stays the same one `rg` on the command line runs.
 //
-//   B. dsh-fs-local -> link(tempPath, absolutePath) as an exclusive-create
-//      publish. Android SELinux denies link(2) outright (EACCES/EPERM), so
+//   B. file publish -> link(tempPath, absolutePath) as an exclusive-create
+//      step (dsh-fs-local before 0.2.3-alpha.4, the shared file operations
+//      after it). Android SELinux denies link(2) outright (EACCES/EPERM), so
 //      every `write` tool call fails while the file is absent. Fix: fall back
 //      to renameat2(RENAME_NOREPLACE) — atomic, and reports EEXIST on
-//      collision, which is exactly the contract link-when-absent provided.
+//      collision, which is exactly the contract link-when-absent provided. The
+//      newer layout takes the fallback as a `linkFile` hook supplied by
+//      dsh-fs-local; the older one has the branch rewritten in place.
 //
 // Each fix is independently idempotent and verifies itself after writing.
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -123,6 +126,41 @@ const _dshTermuxRenameNoReplace = (from, to) => new Promise((resolve, reject) =>
 	});
 });`;
 
+// dsh 0.2.3-alpha.4 moved the publication itself into
+// @deepseek-ai/dsh-util-file-operations: the shared operation runs with the
+// hooks a backend hands it, and its exclusive-create half is
+// `hooks.linkFile ?? fs.link`. Supplying the hook here keeps the Android
+// fallback inside the platform-local backend instead of in source text that
+// is also sent to remote environments, where the binding does not exist.
+const NEW_IMPORT_ANCHOR =
+    'import { fileOperation, fileOperationError, fileOperations } from "@deepseek-ai/dsh-util-file-operations";';
+const NEW_HOOK_ANCHOR = '\t\t\t\treplaceFile: replaceFileWin32,';
+const NEW_HOOK_MARK = 'linkFile: _dshTermuxLinkFile';
+
+const NEW_HELPER = `${NEW_IMPORT_ANCHOR}
+/* dsh-termux-fix: fs-local link helper — Android SELinux denies link(2) outright. */
+import { createRequire as _dshTermuxCreateRequire } from "node:module";
+const _dshTermuxRequire = _dshTermuxCreateRequire(import.meta.url);
+let _dshTermuxSystemBinding;
+function _dshTermuxLoadSystem() {
+	_dshTermuxSystemBinding ??= _dshTermuxRequire("@deepseek-ai/node-addon-system-android-arm64/bin/system.node");
+	return _dshTermuxSystemBinding;
+}
+const _dshTermuxRenameNoReplace = (from, to) => new Promise((resolve, reject) => {
+	_dshTermuxLoadSystem().renameNoReplace(from, to, (errno) => {
+		if (errno === 0) resolve();
+		else reject(Object.assign(new Error(\`renameat2 RENAME_NOREPLACE failed: \${errno}\`), { code: errno === 17 ? "EEXIST" : \`ERRNO_\${errno}\` }));
+	});
+});
+async function _dshTermuxLinkFile(from, to) {
+	try {
+		await fs.link(from, to);
+	} catch (error) {
+		if (!(error?.code === "EACCES" || error?.code === "EPERM")) throw error;
+		await _dshTermuxRenameNoReplace(from, to);
+	}
+}`;
+
 // The publish branch is the one anchor that moved in a dsh release that
 // otherwise left this file alone, so it is kept as a candidate list rather
 // than a single string: when 0.2.2-rc.1 turned `createIfAbsent` from an
@@ -200,22 +238,43 @@ function patchFsLocal() {
     let src = original;
     let changed = false;
 
+    // The publication moved in dsh 0.2.3-alpha.4: the link() call now lives in
+    // @deepseek-ai/dsh-util-file-operations, and dsh-fs-local supplies the hooks
+    // that shared operation runs with. The import only the newer layout has
+    // tells the two apart; a file matching neither side is an unknown layout.
+    const newerHits = count(src, NEW_IMPORT_ANCHOR);
+    const olderHits = count(src, IMPORT_ANCHOR);
+    if (newerHits + olderHits !== 1) {
+        console.error('    fs-local: cannot identify the publish layout — expected exactly one known anchor (upstream layout changed)');
+        return false;
+    }
+
     // Two independent rewrites, applied in one pass. This used to recurse back
     // into itself after each write, which turned a marker mismatch (the comment
     // says "link() helper", the marker said "link helper") into an unbounded
     // loop that kept re-inserting the helper. Sequential and idempotent now:
     // a marker that does not match its own comment is a loud failure, not a spin.
     if (!src.includes(HELPER_MARK)) {
-        if (count(src, IMPORT_ANCHOR) !== 1) {
-            console.error('    fs-local: import anchor not found exactly once (upstream layout changed)');
-            return false;
-        }
-        src = src.replace(IMPORT_ANCHOR, HELPER);
+        const helper = newerHits === 1 ? NEW_HELPER : HELPER;
+        src = src.replace(newerHits === 1 ? NEW_IMPORT_ANCHOR : IMPORT_ANCHOR, helper);
         changed = true;
         console.log('    fs-local: helper inserted');
     }
 
-    if (!src.includes('_dshTermuxRenameNoReplace(tempPath, absolutePath)')) {
+    if (newerHits === 1) {
+        // The shared file operation calls `hooks.linkFile ?? fs.link`, so a hook
+        // that retries with renameat2(RENAME_NOREPLACE) closes the SELinux gap
+        // without editing the shared source text that remote environments run.
+        if (!src.includes(NEW_HOOK_MARK)) {
+            if (count(src, NEW_HOOK_ANCHOR) !== 1) {
+                console.error('    fs-local: hooks anchor not found exactly once (upstream layout changed)');
+                return false;
+            }
+            src = src.replace(NEW_HOOK_ANCHOR, `${NEW_HOOK_ANCHOR}\n\t\t\t\t${NEW_HOOK_MARK},`);
+            changed = true;
+            console.log('    fs-local: exclusive-create publish falls back to renameat2(RENAME_NOREPLACE) [linkFile hook]');
+        }
+    } else if (!src.includes('_dshTermuxRenameNoReplace(tempPath, absolutePath)')) {
         // Pick the shape whose anchor is uniquely present. A shape that matches
         // zero times is simply not this dsh version; one that matches more than
         // once is ambiguous and must abort, because replacing two sites with one
@@ -241,13 +300,13 @@ function patchFsLocal() {
         console.log(`    fs-local: exclusive-create publish falls back to renameat2(RENAME_NOREPLACE) [${shape.label}]`);
     }
 
-    // Both markers must now be present, whether or not this run wrote anything.
+    // The markers must now be present, whether or not this run wrote anything.
     // A file that reports "already patched" while missing a half is the exact
     // failure mode --check exists to catch.
-    for (const [marker, label] of [
-        [HELPER_MARK, 'helper'],
-        ['_dshTermuxRenameNoReplace(tempPath, absolutePath)', 'publish fallback'],
-    ]) {
+    const markers = newerHits === 1
+        ? [[HELPER_MARK, 'helper'], [NEW_HOOK_MARK, 'publish hook']]
+        : [[HELPER_MARK, 'helper'], ['_dshTermuxRenameNoReplace(tempPath, absolutePath)', 'publish fallback']];
+    for (const [marker, label] of markers) {
         if (!src.includes(marker)) {
             console.error(`    fs-local: ${label} missing after patching — refusing to write`);
             return false;

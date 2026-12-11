@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.13.1] — 2026-12-11
+
+### Fixed
+
+- **Step 8 refused to patch `dsh-fs-local` on dsh 0.2.3-alpha.4 with `import anchor not found exactly once`.** Upstream moved the exclusive-create publication into `@deepseek-ai/dsh-util-file-operations`, which now calls `hooks.linkFile ?? fs.link`, so `dsh-fs-local` keeps no `link()` branch and its old import anchor no longer exists. Because the step aborted, step 9 never ran and `--check` reported `sharp will not load` as collateral. The patch now detects which layout is installed: on 0.2.3-alpha.4 and newer it injects a `linkFile` hook into `dsh-fs-local`'s `localFileOperation` that retries `renameat2(RENAME_NOREPLACE)` on `EACCES`/`EPERM`; 0.2.2 and earlier keep the in-place rewrite. The hook leaves the Android-specific fallback in the platform backend instead of the shared source text that remote environments also execute.
+- **Step 8 only parsed the patched file, so a structurally valid but wrong patch passed.** It now runs the patched publication for real: construct `LocalFileSystem`, create a file with `createIfAbsent`, confirm a second create is still refused with `FS_NOT_OBSERVED`, and confirm a replacement updates it. A future upstream move fails the step instead of the user's first `write`.
+- **`--check` accepted a half-patched `dsh-fs-local`.** The `8 fs-local link fallback` line now requires both the helper marker and the active publish hook (or, on older layouts, the in-place fallback call).
+
 ## [1.13.0] — 2026-11-06
 
 ### Added
